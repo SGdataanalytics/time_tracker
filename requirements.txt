@@ -1,1 +1,6 @@
 Flask==3.1.3
+
+# WSGI production server used by the permanent systemd service
+# (deploy/time-tracker.service). Not used by run.py / local development,
+# which still uses Flask's built-in development server directly.
+gunicorn==27.0.1

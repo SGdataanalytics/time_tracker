@@ -18,6 +18,7 @@
 - [Learning requirement](#learning-requirement)
 - [Cline permissions philosophy](#cline-permissions-philosophy)
 - [Current status](#current-status)
+- [Runtime / deployment architecture](#runtime--deployment-architecture)
 - [Phase 1 architecture decisions](#phase-1-architecture-decisions)
 - [Open design decisions](#open-design-decisions)
 
@@ -555,9 +556,44 @@ Currently:
 - `app/__init__.py` implements the `create_app()` application factory, wires up `app/db.py`, and has been validated to correctly create the schema in the `instance/` database
 - `app/categories.py` exists and is the Phase 1 source of truth for categories and subcategories
 - the `instance/` SQLite database has been created locally and is excluded from Git via `.gitignore`
-- `app/routes.py` and the templates/static files under `app/templates/` and `app/static/` are the next implementation step
+- `app/routes.py` and the templates/static files under `app/templates/` and `app/static/` have been implemented; Phase 1 (manual entry, editing, SQLite persistence, categories/subcategories, optional descriptions, derived end-time display) is working and tested
+- the app is reachable over the private Tailscale tailnet at `http://100.69.126.25:5000`
+- `run.py` (Flask's development server) is being replaced, for permanent/daily operation, by Gunicorn supervised via systemd — see [Runtime / deployment architecture](#runtime--deployment-architecture). `run.py` remains available for local development.
 
-The next step is to implement routes and templates on top of the already-validated data layer.
+The next step (in progress) is moving from a manually started development server to a permanently running, auto-restarting service, without changing network exposure (still Tailscale-only) or application behavior.
+
+---
+
+## Runtime / deployment architecture
+
+This section documents how the application is permanently run in daily use, distinct from local development.
+
+### Local development
+
+- `run.py` starts Flask's built-in development server directly (`.venv/bin/python run.py`).
+- Supports `--port` to avoid conflicting with the permanent service (default 5000; use e.g. `--port 5001` to run both at once).
+- Binds to the Tailscale IP `100.69.126.25` by default, `debug=False`, exactly as before.
+- No real `SECRET_KEY` is required for local development; an insecure built-in default is used, with a logged warning.
+
+### Permanent operation
+
+- **Gunicorn** is the WSGI server used for continuous/daily operation. It loads the existing `create_app()` factory directly (`app:create_app()`), so no application code was restructured to support it.
+- **systemd** supervises the Gunicorn process via a unit template version-controlled at `deploy/time-tracker.service` (copied to `/etc/systemd/system/time-tracker.service` to deploy). This provides:
+  - automatic start on boot (`systemctl enable`)
+  - automatic restart if the process crashes (`Restart=on-failure`)
+  - independence from any VS Code/SSH session
+- Gunicorn runs with a single worker (`--workers 1`), since this is a single-user app backed by SQLite and minimizing resource use is preferred over concurrency.
+- Gunicorn binds to the same Tailscale IP and port already used by `run.py` (`100.69.126.25:5000`). No firewall, router, or Tailscale configuration changes are involved — reachability is controlled purely by which network interface the process binds to, same as before.
+- A helper script, `deploy/wait_for_tailscale_ip.sh`, runs as `ExecStartPre` to wait until the Tailscale IP is actually present on the `tailscale0` interface before Gunicorn starts, since `tailscaled.service` being reported active by systemd does not guarantee the IP is bound yet at that instant during boot. `StartLimitIntervalSec`/`StartLimitBurst` bound how many restart attempts are made if this (or anything else) keeps failing.
+- `SECRET_KEY` for permanent operation is supplied via systemd's `EnvironmentFile=`, pointing at a root-owned, non-world-readable file (`/etc/time-tracker/time-tracker.env`) that lives outside the Git repository. The application (`app/__init__.py`) refuses to start under `TIME_TRACKER_ENV=production` if `SECRET_KEY` is missing, empty, or still the insecure default `"dev"`. Cline does not create, read, or print that file's contents — see `policy.md`.
+- Full operating instructions (install, start/stop/restart/status/logs, verification tests, rollback) live in `deploy/README.md`.
+- `deploy/backup_db.sh` creates a consistent SQLite backup (via SQLite's own backup API) under `instance/backups/` before deployment changes. Normal database initialization (`CREATE TABLE IF NOT EXISTS`) and the deployment process never delete or reinitialize existing data.
+
+### What does not change
+
+- No Docker, reverse proxy, or new database — only Gunicorn + systemd were added, per the project's KISS principle.
+- No firewall, router, SSH, or Tailscale configuration changes.
+- The app remains reachable only on the private Tailscale tailnet.
 
 ---
 

@@ -1,0 +1,64 @@
+# systemd unit for the time_tracker Flask app, served permanently via
+# Gunicorn and bound only to the private Tailscale interface.
+#
+# This file is version-controlled as a TEMPLATE. To deploy it, copy it to
+# /etc/systemd/system/time-tracker.service (requires sudo) -- see
+# deploy/README.md for the exact commands. Editing the installed copy in
+# /etc/systemd/system/ directly will not update this template, and vice
+# versa; keep them in sync manually when either changes.
+#
+# Design notes (see deploy/README.md for the full explanation):
+#
+# - ExecStartPre runs deploy/wait_for_tailscale_ip.sh, which polls until
+#   100.69.126.25 actually exists on the tailscale0 interface. This is
+#   needed because tailscaled.service being "active" (systemd's view)
+#   does not guarantee the IP is already assigned to the interface at
+#   that exact moment during boot -- there can be a short gap. Without
+#   this wait, Gunicorn could try to bind before the address exists and
+#   fail.
+# - Restart=on-failure + RestartSec=10 retries automatically if Gunicorn
+#   crashes or the IP wait times out, without hammering the system in a
+#   tight crash loop.
+# - StartLimitIntervalSec/StartLimitBurst (in [Unit]) cap how many
+#   restart attempts systemd allows within a time window, so a
+#   persistent failure (e.g. Tailscale never coming up) results in the
+#   unit being marked "failed" after a bounded number of attempts,
+#   rather than restarting forever. `systemctl status` / `journalctl`
+#   will then show the real underlying error for diagnosis.
+# - EnvironmentFile loads SECRET_KEY (and nothing else sensitive) from a
+#   root-only file OUTSIDE this Git repository. Cline/the application
+#   never reads or creates that file's contents -- only this path
+#   reference is version-controlled. See deploy/README.md.
+# - TIME_TRACKER_ENV=production makes app/__init__.py refuse to start if
+#   SECRET_KEY is missing, empty, or still "dev" (see app/__init__.py).
+
+[Unit]
+Description=time_tracker Flask app (Gunicorn)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+Requires=tailscaled.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=sg
+Group=sg
+WorkingDirectory=/home/sg/projects/time_tracker
+
+# Real secret lives outside the repo, root-owned, not readable by
+# Cline or committed to Git. Only SECRET_KEY is expected in this file.
+EnvironmentFile=/etc/time-tracker/time-tracker.env
+Environment=TIME_TRACKER_ENV=production
+
+ExecStartPre=/home/sg/projects/time_tracker/deploy/wait_for_tailscale_ip.sh 100.69.126.25 60
+ExecStart=/home/sg/projects/time_tracker/.venv/bin/gunicorn \
+    --workers 1 \
+    --bind 100.69.126.25:5000 \
+    app:create_app()
+
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
