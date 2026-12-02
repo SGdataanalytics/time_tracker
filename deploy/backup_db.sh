@@ -1,53 +1,37 @@
 #!/bin/sh
-# Create a timestamped, consistent backup copy of the time_tracker SQLite
-# database before switching to permanent (systemd/Gunicorn) operation, or
-# at any other time you want a safety copy.
+# Thin wrapper around deploy/backup_db.py's "backup" command, defaulting
+# to the production database/backup locations. See deploy/backup_db.py
+# for the full implementation and safety properties (read-only source,
+# SQLite backup API, integrity_check, overwrite protection, umask 077).
 #
-# Why "sqlite3 .backup" instead of plain `cp`:
-# - If a writer happens to be mid-transaction, a plain file copy could
-#   capture a partially-written/corrupt state.
-# - SQLite's own `.backup` command uses the database's backup API, which
-#   produces a consistent snapshot even if the file is open/in use, and
-#   is the officially recommended way to copy a live SQLite database.
-#
-# This script is read-only with respect to the live database: it never
-# deletes, truncates, or modifies instance/time_tracker.sqlite.
+# The sqlite3 CLI tool is not installed on this server, so the actual
+# backup logic uses Python's built-in sqlite3 module exclusively (no
+# shell-level `sqlite3 .backup` fallback).
 #
 # Usage:
-#   deploy/backup_db.sh
+#   deploy/backup_db.sh [source_db] [backup_dir]
+#
+# With no arguments, defaults to the production paths:
+#   source_db:  /var/lib/time-tracker/time_tracker.sqlite
+#   backup_dir: /var/backups/time-tracker
 #
 # Produces:
-#   instance/backups/time_tracker_YYYYmmdd_HHMMSS.sqlite
+#   <backup_dir>/time_tracker_YYYYmmdd_HHMMSS.sqlite
 
 set -eu
 
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-DB_PATH="${PROJECT_DIR}/instance/time_tracker.sqlite"
-BACKUP_DIR="${PROJECT_DIR}/instance/backups"
-TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
-BACKUP_PATH="${BACKUP_DIR}/time_tracker_${TIMESTAMP}.sqlite"
+SOURCE_DB="${1:-/var/lib/time-tracker/time_tracker.sqlite}"
+BACKUP_DIR="${2:-/var/backups/time-tracker}"
 
-if [ ! -f "$DB_PATH" ]; then
-    echo "No database found at ${DB_PATH} -- nothing to back up." >&2
-    exit 1
-fi
-
-mkdir -p "$BACKUP_DIR"
-
-if command -v sqlite3 >/dev/null 2>&1; then
-    sqlite3 "$DB_PATH" ".backup '${BACKUP_PATH}'"
+# Prefer the venv colocated with this script's checkout/release (each
+# production release has its own virtual environment under
+# <release>/.venv -- see deploy/README.md); fall back to plain python3
+# if none is found (e.g. a bare dev checkout without .venv yet).
+if [ -x "${PROJECT_DIR}/.venv/bin/python" ]; then
+    PYTHON="${PROJECT_DIR}/.venv/bin/python"
 else
-    # Fall back to Python's built-in sqlite3 module (same backup API)
-    # if the sqlite3 CLI tool isn't installed on this machine.
-    "${PROJECT_DIR}/.venv/bin/python" -c "
-import sqlite3
-src = sqlite3.connect('${DB_PATH}')
-dst = sqlite3.connect('${BACKUP_PATH}')
-with dst:
-    src.backup(dst)
-src.close()
-dst.close()
-"
+    PYTHON="python3"
 fi
 
-echo "Backup written to: ${BACKUP_PATH}"
+exec "$PYTHON" "${PROJECT_DIR}/deploy/backup_db.py" backup "$SOURCE_DB" "$BACKUP_DIR"

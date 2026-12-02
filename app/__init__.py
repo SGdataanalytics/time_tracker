@@ -18,46 +18,116 @@ from flask import Flask
 from . import db
 
 
-def create_app(test_config=None):
-    app = Flask(__name__, instance_relative_config=True)
+def create_app(test_config=None, instance_path=None):
+    """Build and configure the Flask app.
 
-    # Default configuration. `instance_path` points at the instance/
-    # folder next to this package, which is git-ignored and intended for
-    # environment-specific, non-source files such as the SQLite database.
-    #
+    `instance_path` is an optional override of Flask's own
+    `instance_path` (which otherwise defaults to an `instance/` folder
+    next to this package). Tests pass an isolated `tempfile` directory
+    here so that exercising the *default* database-path logic (i.e.
+    calling `create_app()` with no `test_config["DATABASE"]` override)
+    never creates or touches files under the real project's `instance/`
+    folder. Normal application startup (run.py, the production systemd
+    service) never passes this argument.
+    """
+    app = Flask(
+        __name__, instance_relative_config=True, instance_path=instance_path
+    )
+
+    # Is this the permanent/production deployment? Set only by the
+    # systemd-managed service (see deploy/time-tracker.service), never by
+    # local development.
+    is_production = os.environ.get("TIME_TRACKER_ENV") == "production"
+
+    # DATABASE_PATH lets each environment point at its own database file
+    # without changing code:
+    # - Production (deploy/time-tracker.service) always sets it explicitly
+    #   to /var/lib/time-tracker/time_tracker.sqlite.
+    # - Local development normally leaves it unset and falls back to
+    #   instance/time_tracker_dev.sqlite -- a separate file from any real
+    #   data, intended to hold only synthetic data (see
+    #   scripts/seed_dev_data.py). `instance/` is git-ignored either way.
+    database_path_env = os.environ.get("DATABASE_PATH")
+    default_database = database_path_env or os.path.join(
+        app.instance_path, "time_tracker_dev.sqlite"
+    )
+
+    # SESSION_COOKIE_NAME is also environment-specific so a browser/device
+    # that talks to both the dev server and the production service at the
+    # same time (e.g. over Tailscale, see run.py --tailscale) never
+    # confuses the two sessions by sharing one cookie name.
+    default_cookie_name = (
+        "time_tracker_session" if is_production else "time_tracker_dev_session"
+    )
+
     # SECRET_KEY is read from the process environment, never hard-coded.
-    # For permanent/production operation (the systemd service in
-    # deploy/time-tracker.service), the real value is supplied via
+    # For permanent/production operation, the real value is supplied via
     # systemd's EnvironmentFile pointing at an untracked, root-only file
     # outside the repository (see deploy/README.md). Application code
     # never reads, logs, or stores that file itself -- only the resulting
     # environment variable's presence is checked below.
     app.config.from_mapping(
         SECRET_KEY=os.environ.get("SECRET_KEY") or "dev",
-        DATABASE=os.path.join(app.instance_path, "time_tracker.sqlite"),
+        DATABASE=default_database,
+        SESSION_COOKIE_NAME=os.environ.get("SESSION_COOKIE_NAME")
+        or default_cookie_name,
+        # False by default (local development): sqlite3.connect() is
+        # allowed to auto-create a missing database file, same as
+        # before. Set to True only for the real production path below --
+        # never implicitly for test_config, which bypasses all
+        # production-only checks (see the `if test_config is not None`
+        # branch immediately below).
+        REQUIRE_EXISTING_DATABASE=False,
     )
 
     if test_config is not None:
-        # Allow tests to override configuration (e.g. use a separate
-        # test database file) without touching real application data.
-        # Explicit test configuration is never subject to the
-        # production SECRET_KEY check below.
+        # Allow tests to override configuration (e.g. use a separate,
+        # isolated temporary database file) without touching real
+        # application data. Explicit test configuration is never subject
+        # to the production checks below, including
+        # REQUIRE_EXISTING_DATABASE -- tests create their own temporary
+        # database files as needed and are not expected to pre-create an
+        # empty file just to satisfy this check.
         app.config.from_mapping(test_config)
-    elif os.environ.get("TIME_TRACKER_ENV") == "production":
+    elif is_production:
         # Permanent/production operation must never run with a missing or
-        # insecure SECRET_KEY: Flask uses it to sign session cookies and
-        # other security-sensitive data, which matters once the app is
-        # reachable continuously over the tailnet. Fail loudly and refuse
-        # to start rather than silently falling back to an insecure
-        # default. TIME_TRACKER_ENV=production is set only by the
-        # systemd-managed deployment (see deploy/time-tracker.service and
-        # deploy/README.md), never by local development.
+        # insecure SECRET_KEY, or with no explicit DATABASE_PATH (which
+        # would otherwise silently fall back to a path inside the
+        # read-only, protected code directory -- see deploy/README.md and
+        # the systemd hardening in deploy/time-tracker.service). Fail
+        # loudly and refuse to start rather than silently using an
+        # insecure or wrong default.
+        #
+        # The database file itself is also expected to already exist in
+        # production -- created once via the migration/restore procedure
+        # in deploy/README.md, never by the application. Silently
+        # creating a brand-new, empty database file if the configured
+        # path is missing (sqlite3.connect()'s normal behaviour) would be
+        # exactly the wrong failure mode here: it would hide a wrong
+        # DATABASE_PATH, a failed migration/restore, or an accidentally
+        # deleted production database behind what looks like a
+        # perfectly healthy, merely-empty app. See app/db.py's
+        # get_db(), which enforces this on every new connection, not
+        # just at startup (e.g. if the file is deleted while the
+        # service is already running).
+        app.config["REQUIRE_EXISTING_DATABASE"] = True
+
+        missing = []
         if app.config["SECRET_KEY"] in (None, "", "dev"):
+            missing.append(
+                "SECRET_KEY (missing, empty, or still the insecure "
+                "default 'dev')"
+            )
+        if not database_path_env:
+            missing.append(
+                "DATABASE_PATH (must be set explicitly for production; "
+                "it never falls back to the instance/ default)"
+            )
+        if missing:
             raise RuntimeError(
-                "SECRET_KEY environment variable must be set to a real, "
-                "non-default secret value when TIME_TRACKER_ENV=production. "
-                "Refusing to start the permanent/production service with a "
-                "missing or insecure SECRET_KEY. See deploy/README.md."
+                "Refusing to start the permanent/production service: "
+                + "; ".join(missing)
+                + ". See deploy/README.md."
             )
     elif app.config["SECRET_KEY"] == "dev":
         # Local development only (e.g. `python run.py`, no

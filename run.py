@@ -7,27 +7,36 @@ Run with:
 This starts Flask's built-in development server. It is intended for local
 development only, not for production deployment.
 
-Avoiding port conflicts with the permanent service
-----------------------------------------------------
-The permanent systemd service (see deploy/time-tracker.service) runs
-Gunicorn bound to the same address this script uses by default,
-100.69.126.25:5000. Only one process can bind a given host:port at a
-time, so if the systemd service is already running, starting this
-script as-is will fail with "Address already in use".
+Defaults
+--------
+By default this binds to 127.0.0.1:5001 (localhost only, not reachable
+from other devices). Port 5001 is used so local development never
+collides with the permanent production service, which runs entirely
+separately under /opt/time-tracker (see deploy/README.md) and is
+unaffected by anything in this repository checkout.
 
-To develop locally without stopping the permanent service, either:
+The development database defaults to instance/time_tracker_dev.sqlite
+(see app/__init__.py), a file intended to hold only synthetic test data
+(see scripts/seed_dev_data.py) -- never the real production data, which
+lives at /var/lib/time-tracker/time_tracker.sqlite under the separate
+time-tracker service account.
 
-  1. Temporarily stop the service first (requires sudo, run manually):
-         sudo systemctl stop time-tracker
-     then restart it when done:
-         sudo systemctl start time-tracker
+Optional: binding to Tailscale
+-------------------------------
+Pass --tailscale to instead bind to this machine's Tailscale IP
+(100.69.126.25), e.g. to test from a phone on the tailnet:
 
-  2. Or run the dev server on a different port, leaving the permanent
-     service untouched:
-         .venv/bin/python run.py --port 5001
-     and browse to http://100.69.126.25:5001 instead.
+    .venv/bin/python run.py --tailscale --port 5001
 
-Option 2 is usually simplest for day-to-day development.
+debug is always False when --tailscale is used (enforced below,
+regardless of --debug), since Werkzeug's interactive in-browser debugger
+can execute arbitrary Python and must never be exposed over a real
+network interface. debug=True is only ever allowed on the default
+127.0.0.1-only binding, and only if --debug is passed explicitly.
+
+No firewall, router, port-forwarding, SSH, or Tailscale configuration is
+changed by this script -- it only chooses which local interface Flask's
+own development server listens on.
 """
 
 import argparse
@@ -41,32 +50,39 @@ if __name__ == "__main__":
     parser.add_argument(
         "--port",
         type=int,
-        default=5000,
-        help="Port to bind the dev server to (default: 5000). Use a "
-        "different port (e.g. 5001) to avoid conflicting with the "
-        "permanent systemd service if it is already running.",
+        default=5001,
+        help="Port to bind the dev server to (default: 5001).",
+    )
+    parser.add_argument(
+        "--tailscale",
+        action="store_true",
+        help=(
+            "Bind to this machine's Tailscale IP (100.69.126.25) instead "
+            "of 127.0.0.1, so the dev server is reachable from other "
+            "devices on the private tailnet (e.g. a phone). debug is "
+            "always disabled when this is used. No network/Tailscale "
+            "configuration is changed by this flag."
+        ),
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help=(
+            "Enable Flask's debug mode (auto-reload + interactive "
+            "debugger). Only has an effect on the default 127.0.0.1-only "
+            "binding; ignored (forced off) when --tailscale is used."
+        ),
     )
     args = parser.parse_args()
 
-    # host="100.69.126.25" binds the dev server specifically to this
-    # machine's Tailscale interface (tailscale0), instead of the previous
-    # default of 127.0.0.1 (localhost only). This is a least-privilege
-    # choice: the app becomes reachable from other devices on your
-    # private Tailscale tailnet (e.g. your phone), but NOT from the
-    # regular home LAN/Wi-Fi interfaces, since Flask only listens on the
-    # one IP address given here. No firewall, router, port-forwarding,
-    # SSH, or Tailscale configuration is changed by this.
-    #
-    # From a phone joined to the same tailnet, the app is reachable at:
-    #   http://100.69.126.25:<port>
-    #
-    # debug=False here (instead of the usual development default of
-    # True) because the server is now reachable over a real network
-    # interface rather than only from this machine. Werkzeug's debug
-    # mode includes an interactive in-browser debugger that can execute
-    # arbitrary Python, so it must not be exposed over the tailnet. When
-    # working purely on localhost (host left at its 127.0.0.1 default),
-    # debug=True remains fine to re-enable for a tighter edit/reload
-    # loop.
-    app.run(host="100.69.126.25", port=args.port, debug=False)
+    if args.tailscale:
+        host = "100.69.126.25"
+        debug = False
+    else:
+        host = "127.0.0.1"
+        debug = args.debug
+
+    # From a phone joined to the same tailnet (only when --tailscale is
+    # given), the app is reachable at: http://100.69.126.25:<port>
+    app.run(host=host, port=args.port, debug=debug)
 

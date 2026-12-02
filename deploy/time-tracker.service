@@ -1,7 +1,8 @@
 # systemd unit for the time_tracker Flask app, served permanently via
 # Gunicorn and bound only to the private Tailscale interface.
 #
-# This file is version-controlled as a TEMPLATE. To deploy it, copy it to
+# This file is version-controlled as a TEMPLATE, part of a release under
+# /opt/time-tracker/releases/<commit>/. To deploy it, copy it to
 # /etc/systemd/system/time-tracker.service (requires sudo) -- see
 # deploy/README.md for the exact commands. Editing the installed copy in
 # /etc/systemd/system/ directly will not update this template, and vice
@@ -9,56 +10,108 @@
 #
 # Design notes (see deploy/README.md for the full explanation):
 #
-# - ExecStartPre runs deploy/wait_for_tailscale_ip.sh, which polls until
-#   100.69.126.25 actually exists on the tailscale0 interface. This is
-#   needed because tailscaled.service being "active" (systemd's view)
-#   does not guarantee the IP is already assigned to the interface at
-#   that exact moment during boot -- there can be a short gap. Without
-#   this wait, Gunicorn could try to bind before the address exists and
-#   fail.
+# - ExecStartPre runs wait_for_tailscale_ip.sh (from the active release),
+#   which polls until 100.69.126.25 actually exists on the tailscale0
+#   interface. This is needed because tailscaled.service being "active"
+#   (systemd's view) does not guarantee the IP is already assigned to
+#   the interface at that exact moment during boot -- there can be a
+#   short gap. Without this wait, Gunicorn could try to bind before the
+#   address exists and fail.
 # - Restart=on-failure + RestartSec=10 retries automatically if Gunicorn
 #   crashes or the IP wait times out, without hammering the system in a
 #   tight crash loop.
-# - StartLimitIntervalSec/StartLimitBurst (in [Unit]) cap how many
-#   restart attempts systemd allows within a time window, so a
-#   persistent failure (e.g. Tailscale never coming up) results in the
-#   unit being marked "failed" after a bounded number of attempts,
-#   rather than restarting forever. `systemctl status` / `journalctl`
-#   will then show the real underlying error for diagnosis.
-# - EnvironmentFile loads SECRET_KEY (and nothing else sensitive) from a
-#   root-only file OUTSIDE this Git repository. Cline/the application
-#   never reads or creates that file's contents -- only this path
-#   reference is version-controlled. See deploy/README.md.
+# - StartLimitIntervalSec=600 / StartLimitBurst=5 (in [Unit]): systemd
+#   counts restart attempts in a rolling 600-second (10-minute) window.
+#   If a 6th restart attempt would be needed within that same window,
+#   systemd instead marks the unit "failed" and stops retrying, rather
+#   than restarting forever. In practice, with RestartSec=10 between
+#   attempts, 5 attempts span roughly 50 seconds, so in the overwhelming
+#   majority of cases either the service recovers well within the first
+#   minute, or it is marked failed long before the 600-second window
+#   elapses -- the 600s figure is a bound on the counting window, not a
+#   guarantee that systemd keeps retrying for 10 minutes. Once "failed",
+#   `systemctl status time-tracker` and `journalctl -u time-tracker`
+#   show the real underlying error; a manual `systemctl restart
+#   time-tracker` is then required after fixing the cause.
+# - EnvironmentFile loads ONLY SECRET_KEY from a root-only file OUTSIDE
+#   this Git repository (/etc/time-tracker/time-tracker.env). That file
+#   predates this unit and must remain untouched/unexpanded -- Cline
+#   never reads, creates, or modifies its contents. DATABASE_PATH is NOT
+#   a secret (it is a fixed, non-sensitive filesystem path), so it is
+#   set directly below via Environment=, version-controlled here like
+#   any other non-sensitive configuration value, instead of being added
+#   to the protected secret file.
 # - TIME_TRACKER_ENV=production makes app/__init__.py refuse to start if
-#   SECRET_KEY is missing, empty, or still "dev" (see app/__init__.py).
+#   SECRET_KEY is missing/empty/"dev", or if DATABASE_PATH is unset (see
+#   app/__init__.py). It additionally refuses to start -- or to open a
+#   new connection later, e.g. after the file disappears while already
+#   running -- if the DATABASE_PATH file does not already exist (see
+#   app/db.py's get_db()): the database is created once via the
+#   migration/restore procedure in deploy/README.md, never implicitly
+#   by the application itself.
+# - Hardening directives (NoNewPrivileges, ProtectSystem=strict,
+#   ReadWritePaths, etc.) enforce at the OS level, not just by
+#   convention, that the service can only write to the database and
+#   temp directories it actually needs -- including /opt/time-tracker
+#   itself, which is read-only to this service just like to the
+#   developer's own unprivileged account.
 
 [Unit]
 Description=time_tracker Flask app (Gunicorn)
 After=network-online.target tailscaled.service
 Wants=network-online.target
 Requires=tailscaled.service
-StartLimitIntervalSec=300
+StartLimitIntervalSec=600
 StartLimitBurst=5
 
 [Service]
 Type=simple
-User=sg
-Group=sg
-WorkingDirectory=/home/sg/projects/time_tracker
+User=time-tracker
+Group=time-tracker
+WorkingDirectory=/opt/time-tracker/current
 
-# Real secret lives outside the repo, root-owned, not readable by
-# Cline or committed to Git. Only SECRET_KEY is expected in this file.
+# The real secret lives outside the repo, root-owned, not readable by
+# Cline or committed to Git. ONLY SECRET_KEY is expected in this file --
+# it must remain untouched (see deploy/README.md and policy.md).
 EnvironmentFile=/etc/time-tracker/time-tracker.env
+
+# DATABASE_PATH is NOT a secret -- it's a fixed path -- so it is set
+# directly here, version-controlled like the rest of this unit, rather
+# than being added to the protected secret file above.
+Environment=DATABASE_PATH=/var/lib/time-tracker/time_tracker.sqlite
 Environment=TIME_TRACKER_ENV=production
 
-ExecStartPre=/home/sg/projects/time_tracker/deploy/wait_for_tailscale_ip.sh 100.69.126.25 60
-ExecStart=/home/sg/projects/time_tracker/.venv/bin/gunicorn \
+ExecStartPre=/opt/time-tracker/current/deploy/wait_for_tailscale_ip.sh 100.69.126.25 60
+ExecStart=/opt/time-tracker/current/.venv/bin/gunicorn \
     --workers 1 \
     --bind 100.69.126.25:5000 \
     app:create_app()
 
 Restart=on-failure
 RestartSec=10
+
+# --- Security hardening ---------------------------------------------
+# NoNewPrivileges: this process (and anything it execs) can never gain
+# more privileges than it starts with (e.g. via setuid binaries).
+NoNewPrivileges=true
+# ProtectSystem=strict: the entire filesystem is mounted read-only for
+# this service except paths explicitly listed in ReadWritePaths below.
+# This is what actually enforces "production code/venv is not writable
+# by the service account" at the OS level, on top of file ownership.
+ProtectSystem=strict
+# ProtectHome: /home (including /home/sg) is made inaccessible to this
+# service entirely -- it has no business reading the developer's files.
+ProtectHome=true
+# Gunicorn needs a writable temp directory (e.g. for its heartbeat/worker
+# temp files) and the app needs to write to its database directory.
+# PrivateTmp=true gives this service its own isolated /tmp (not shared
+# with other processes) which is writable despite ProtectSystem=strict.
+PrivateTmp=true
+ReadWritePaths=/var/lib/time-tracker
+# Each release's own code and venv directory (including /opt/time-tracker
+# itself) remain read-only to this service, same as to the developer's
+# unprivileged account -- enforced both by root:root ownership (see
+# deploy/README.md) and by ProtectSystem=strict here.
 
 [Install]
 WantedBy=multi-user.target

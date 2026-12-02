@@ -26,7 +26,12 @@ INTERVAL=2
 elapsed=0
 
 while [ "$elapsed" -lt "$MAX_WAIT" ]; do
-    if ip -4 addr show tailscale0 2>/dev/null | grep -q "inet ${TARGET_IP}/"; then
+    # -F (fixed string, not regex): the IP address contains literal dots,
+    # which are regex "any character" wildcards under plain `grep -q`.
+    # That could in theory match a different, similar-looking address
+    # (e.g. 100.69.126.25 vs 100a69x126y25) as a false positive. -F
+    # matches the string exactly as given, with no metacharacter risk.
+    if ip -4 addr show tailscale0 2>/dev/null | grep -Fq "inet ${TARGET_IP}/"; then
         exit 0
     fi
     sleep "$INTERVAL"

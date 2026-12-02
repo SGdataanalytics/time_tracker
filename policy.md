@@ -354,7 +354,41 @@ When these responsibilities conflict, protection of secrets takes priority.
 
 ---
 
-## 16. Third-party code and licensing
+## 16. Data deletion
+
+Cline must not delete, overwrite, truncate, or reinitialize destructively:
+
+- any existing database file (e.g. `instance/time_tracker.sqlite`,
+  `instance/time_tracker_dev.sqlite`, or the production database at
+  `/var/lib/time-tracker/time_tracker.sqlite`)
+- any existing backup file or backup directory (e.g. under
+  `instance/backups/`, `instance/pre_migration_backups/`, or
+  `/var/backups/time-tracker/`)
+- any user-data directory (e.g. `instance/`, `/var/lib/time-tracker/`,
+  `/var/backups/time-tracker/`), or its contents
+
+without the user's explicit, specific approval for that exact action.
+
+This applies regardless of whether the deletion would happen directly
+(e.g. `rm`, `DROP TABLE`, truncation), indirectly (e.g. an overwrite
+during a restore, migration, or "clean rebuild" step), or as a
+side-effect of a broader command (e.g. a blanket cleanup script).
+
+Database initialization code must continue to use `CREATE TABLE IF NOT
+EXISTS` rather than `DROP TABLE`, consistent with the Phase 1
+architecture decisions in `PROJECT.md`. Tooling that backs up, restores,
+or migrates data (see `deploy/backup_db.py`) must refuse to silently
+overwrite an existing backup or destination file, and must verify data
+integrity (e.g. `PRAGMA integrity_check`) before treating any copy as
+valid.
+
+If a task appears to require deleting or overwriting any of the above,
+Cline must stop and ask the user for explicit confirmation of the exact
+path(s) involved before proceeding.
+
+---
+
+## 17. Third-party code and licensing
 
 This project may later be used commercially.
 

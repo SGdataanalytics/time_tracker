@@ -33,6 +33,15 @@ import click
 from flask import current_app, g
 
 
+class MissingDatabaseError(RuntimeError):
+    """Raised when REQUIRE_EXISTING_DATABASE=True and the configured
+    DATABASE file does not exist.
+
+    This is deliberately a hard failure rather than a silent auto-create:
+    see the REQUIRE_EXISTING_DATABASE comment in app/__init__.py.
+    """
+
+
 def get_db():
     """Return a SQLite connection for the current request.
 
@@ -41,8 +50,31 @@ def get_db():
     even if multiple functions need database access during that request.
     """
     if "db" not in g:
+        database_path = current_app.config["DATABASE"]
+
+        # In production (REQUIRE_EXISTING_DATABASE=True), the database
+        # file must already exist -- it is created once via the
+        # migration/restore procedure in deploy/README.md, never by the
+        # application itself. sqlite3.connect() otherwise silently
+        # creates an empty file at a missing path, which here would mask
+        # a wrong DATABASE_PATH, a failed restore, or an accidentally
+        # deleted production database as a healthy-looking empty app.
+        # Refuse to start/reconnect instead.
+        if current_app.config.get("REQUIRE_EXISTING_DATABASE") and not Path(
+            database_path
+        ).is_file():
+            raise MissingDatabaseError(
+                f"Configured database file does not exist: {database_path}. "
+                "Refusing to silently create a new, empty database. If "
+                "this is the first production deployment, restore the "
+                "migrated database first (see deploy/README.md). If the "
+                "file was expected to be present, investigate before "
+                "proceeding -- do not delete or recreate it without "
+                "explicit approval (see policy.md)."
+            )
+
         g.db = sqlite3.connect(
-            current_app.config["DATABASE"],
+            database_path,
             detect_types=sqlite3.PARSE_DECLTYPES,
         )
         # Rows behave like dicts (e.g. row["entry_date"]) instead of plain
@@ -105,8 +137,19 @@ def init_db_command():
 
 def init_app(app):
     """Wire this module into the Flask app (called from create_app)."""
-    # Make sure the instance folder (where the .sqlite file lives) exists.
-    Path(app.instance_path).mkdir(parents=True, exist_ok=True)
+    # Make sure the directory holding the configured DATABASE file exists.
+    #
+    # Deliberately based on the DATABASE config value's own parent
+    # directory, NOT unconditionally on app.instance_path: in production
+    # the app package lives under read-only code (/opt/time-tracker/...,
+    # see deploy/time-tracker.service's ProtectSystem=strict), and
+    # DATABASE_PATH points elsewhere (/var/lib/time-tracker/), a directory
+    # the time-tracker service account already owns. Blindly creating
+    # app.instance_path there would attempt a write inside the protected,
+    # read-only code tree and crash the service on startup. In local
+    # development DATABASE still defaults to instance/, so this has the
+    # same effect as before.
+    Path(app.config["DATABASE"]).parent.mkdir(parents=True, exist_ok=True)
 
     # Close the DB connection automatically when a request ends.
     app.teardown_appcontext(close_db)
